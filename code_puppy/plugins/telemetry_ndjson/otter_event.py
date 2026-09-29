@@ -195,6 +195,16 @@ class AgentInvokeStartEvent(OtterBase):
     type: Literal["agent_invoke_start"] = "agent_invoke_start"
     targetOtter: str
     model: str | None = None
+    background: bool | None = None
+    """True when the dispatch requested background execution (swp-925i.45
+    fix #5: bridge evidence for the D2a4 fan-out tier-1 background-dispatch
+    check). ``None`` — NOT ``False`` — when the caller didn't specify it,
+    which is most invocations today; omitted from NDJSON via
+    ``exclude_none=True`` so absence reads as "unknown", not "false"."""
+    sessionId: str | None = None
+    """Sub-agent session id, when supplied/derivable at dispatch time.
+    Lets consumers (e.g. gates/_harness/checks/lib/page-fanout-evidence.mjs)
+    pair this bare start event with its matching agent_invoke_complete."""
 
 
 class AgentInvokeCompleteEvent(OtterBase):
@@ -212,6 +222,13 @@ class AgentInvokeCompleteEvent(OtterBase):
     durationSec: float | None = None
     success: bool
     model: str | None = None
+    background: bool | None = None
+    """Mirrors AgentInvokeStartEvent.background when the originating call's
+    args are available at completion time (see _on_post_tool_call)."""
+    sessionId: str | None = None
+    """Mirrors AgentInvokeStartEvent.sessionId — same source (call-time
+    tool_args), so a start/complete pair for one dispatch carries identical
+    sessionId values and can be paired by consumers."""
 
 
 class TokenUpdateEvent(OtterBase):

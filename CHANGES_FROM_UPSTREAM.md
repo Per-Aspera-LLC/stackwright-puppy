@@ -106,6 +106,38 @@ rebase:
 - `docs/workspace-plugin-design.md` — 954-line design reference
 - `tests/test_workspace.py`, `tests/test_workspace_bootstrap.py` — unit tests
 - `tests/plugins/project_workspace/` — surface + integration tests
+- `code_puppy/plugins/telemetry_ndjson/` — the entire plugin tree (NDJSON
+  telemetry bridge for `@stackwright-pro/raft`'s gate harness). Zero core
+  edits by design — see the plugin's own `pre_tool_call`/`post_tool_call`
+  hook-selection rationale at the top of `register_callbacks.py` for why it
+  deliberately avoids wiring the (currently dead) upstream `invoke_agent`
+  callback hook instead.
+- `tests/plugins/telemetry_ndjson/` — plugin unit tests
+
+## Plugin changes (own files — no core edits, listed for context only)
+
+### `telemetry_ndjson` — background/sessionId bridge evidence (stackwright swp-925i.45)
+
+Coordinated with `@stackwright-pro/raft`'s bead swp-925i.45 ("make page fan-out REAL and
+UNFAKEABLE") — the gate harness's structural page fan-out evidence check needs proof, straight from
+the runtime, that a page-plan fan-out batch was actually dispatched via
+`invoke_agent(..., background: true)` rather than narrated by an otter through a tool call. Two files
+changed, no core-edit involved (both are inside the plugin's own tree):
+
+- `otter_event.py` — `AgentInvokeStartEvent`/`AgentInvokeCompleteEvent` gained optional
+  `background: bool | None` and `sessionId: str | None` fields (absence, never a fabricated `False`,
+  is the "unknown" signal — matches every other optional field's convention in this module).
+- `register_callbacks.py` — `_on_pre_tool_call`/`_on_post_tool_call` (both already suppress the
+  generic `tool_call`/`tool_complete` for `invoke_agent`/`invoke_agent_with_model` and emit the bare
+  `AgentInvokeStartEvent`/`AgentInvokeCompleteEvent` shape) now populate both new fields from the raw,
+  pre-validation `tool_args` payload via a shared `_extract_background_and_session()` helper. The
+  `background` coercion is explicit string/int matching (`_coerce_background()`) — NOT Python
+  truthiness (`bool("false")` is `True` in Python, which would fabricate exactly the false-positive
+  dispatch evidence this whole bead exists to prevent, since `call.args` at these hooks is the RAW
+  model-emitted payload and can arrive as the string `"true"`/`"false"`, a known LLM tool-calling
+  quirk). Mirrors `@stackwright-pro/mcp`'s own `boolCoerce` (`packages/mcp/src/coerce.ts`).
+- Tests: `tests/plugins/telemetry_ndjson/test_background_dispatch_evidence.py` (new file, kept
+  separate from the architectural lock-in `test_callbacks.py`).
 
 ## Rebase protocol — 5 commit-classes to preserve
 

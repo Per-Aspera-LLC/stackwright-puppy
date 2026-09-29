@@ -151,6 +151,69 @@ def _is_classification_echo(success: bool, duration_ms: float | None) -> bool | 
     return None
 
 
+# swp-925i.45 fix #5: shared extraction so AgentInvokeStartEvent (pre-call)
+# and AgentInvokeCompleteEvent (post-call, when its own tool_args are
+# available -- see _on_post_tool_call) derive background/sessionId from the
+# SAME source (call-time tool_args) and therefore carry identical values,
+# letting consumers pair a start/complete pair by sessionId.
+def _coerce_background(background_raw: Any) -> bool | None:
+    """Explicit, non-truthy coercion for the ``background`` tool arg.
+
+    ``call.args`` at the pre/post-tool-call hooks is the RAW, pre-validation
+    model-emitted payload (parsed via ``json.loads`` when the model
+    serialized its args as a string -- see ``pydantic_patches.py``'s
+    ``json.loads(call.args)`` path) -- i.e. it arrives *before* pydantic-ai's
+    own schema coercion runs. A model/provider can therefore hand this
+    function the Python bool ``True``/``False``, the int ``1``/``0``, or a
+    STRING like ``"true"``/``"false"`` (a known LLM tool-calling quirk).
+    Naive ``bool(...)`` truthiness gets the string case catastrophically
+    wrong -- ``bool("false")`` is ``True`` in Python -- which would fabricate
+    exactly the false-positive background-dispatch evidence this whole bead
+    (swp-925i.45) exists to prevent. Mirrors pro's own ``boolCoerce``
+    (``packages/mcp/src/coerce.ts``): explicit matching, not truthiness.
+
+    True only for the Python bool ``True`` or the case-insensitive strings
+    ``"true"``/``"1"``. False only for the Python bool ``False`` or the
+    case-insensitive strings ``"false"``/``"0"``. Anything else (including
+    ``None``, other ints/floats, or an unrecognized string like
+    ``"garbage"``) returns ``None`` -- the honest "unknown" signal, never a
+    fabricated guess.
+    """
+    if background_raw is None:
+        return None
+    if isinstance(background_raw, bool):
+        return background_raw
+    if isinstance(background_raw, str):
+        lowered = background_raw.strip().lower()
+        if lowered in ("true", "1"):
+            return True
+        if lowered in ("false", "0"):
+            return False
+        return None
+    if background_raw == 1:
+        return True
+    if background_raw == 0:
+        return False
+    return None
+
+
+def _extract_background_and_session(
+    args_dict: dict[str, Any],
+) -> tuple[bool | None, str | None]:
+    """Return (background, sessionId) pulled from an invoke_agent tool_args dict.
+
+    ``background`` is coerced via ``_coerce_background`` -- explicit matching,
+    never Python truthiness (absent or unrecognized -> None, the honest
+    "unknown" signal -- never fabricated False/True). ``sessionId`` mirrors
+    whatever the caller passed as ``session_id`` (None when the caller let
+    code-puppy auto-generate one).
+    """
+    background_val = _coerce_background(args_dict.get("background"))
+    session_id_raw = args_dict.get("session_id")
+    session_id_val = str(session_id_raw) if session_id_raw else None
+    return background_val, session_id_val
+
+
 def _current_otter() -> str | None:
     """Return the currently active sub-agent's name, or None if at top-level.
 
@@ -247,6 +310,7 @@ async def _on_pre_tool_call(*args: Any, **kwargs: Any) -> None:
             args_dict = tool_args_raw if isinstance(tool_args_raw, dict) else {}
             target = args_dict.get("agent_name") or "unknown"
             model = args_dict.get("model_name")
+            background_val, session_id_val = _extract_background_and_session(args_dict)
             writer.emit(
                 AgentInvokeStartEvent(
                     ts=now_iso(),
@@ -254,6 +318,8 @@ async def _on_pre_tool_call(*args: Any, **kwargs: Any) -> None:
                     targetOtter=str(target),
                     otter=_current_otter(),
                     model=str(model) if model else None,
+                    background=background_val,
+                    sessionId=session_id_val,
                 )
             )
             return  # Do NOT also emit ToolCallEvent for sub-agent dispatches.
@@ -287,6 +353,7 @@ async def _on_post_tool_call(*args: Any, **kwargs: Any) -> None:
             kwargs.get("tool_name") or (args[0] if args else None) or "unknown"
         )
         # positional order: tool_name, tool_args, result, duration_ms, context
+        tool_args_raw: Any = args[1] if len(args) > 1 else kwargs.get("tool_args")
         result: Any = args[2] if len(args) > 2 else kwargs.get("result")
         duration_ms_raw: Any = args[3] if len(args) > 3 else kwargs.get("duration_ms")
         duration_ms: float | None = (
@@ -322,6 +389,16 @@ async def _on_post_tool_call(*args: Any, **kwargs: Any) -> None:
                 (duration_ms / 1000.0) if duration_ms is not None else None
             )
 
+            # swp-925i.45 fix #5: mirror background/sessionId onto the
+            # complete event too, from the SAME source (call-time tool_args)
+            # as the start event above -- tool_args IS available here per
+            # the documented positional order (tool_name, tool_args, result,
+            # duration_ms, context), so there is nothing to skip.
+            post_args_dict = tool_args_raw if isinstance(tool_args_raw, dict) else {}
+            background_val, session_id_val = _extract_background_and_session(
+                post_args_dict
+            )
+
             writer.emit(
                 AgentInvokeCompleteEvent(
                     ts=now_iso(),
@@ -331,6 +408,8 @@ async def _on_post_tool_call(*args: Any, **kwargs: Any) -> None:
                     success=error is None,
                     durationSec=duration_sec,
                     model=str(model) if model else None,
+                    background=background_val,
+                    sessionId=session_id_val,
                 )
             )
 
