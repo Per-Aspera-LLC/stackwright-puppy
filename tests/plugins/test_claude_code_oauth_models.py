@@ -218,6 +218,87 @@ class TestModelFiltering:
         assert "claude-opus-4-1-20250805" in filtered
 
 
+class TestBareFamilyMajorIds:
+    """Regression tests: bare claude-{family}-{major} ids (no minor, no date)
+    must be accepted by filter_latest_claude_models. Ported alongside the
+    core-plugins 0.0.76 ``_MODEL_RE`` fix -- previously these ids fell through
+    every hardcoded ``==`` check and both narrow 3-group regexes and were
+    silently dropped (see CHANGES_FROM_UPSTREAM.md).
+    """
+
+    def test_bare_opus_5_accepted(self):
+        filtered = filter_latest_claude_models(["claude-opus-5"])
+        assert filtered == ["claude-opus-5"]
+
+    def test_bare_sonnet_5_accepted(self):
+        filtered = filter_latest_claude_models(["claude-sonnet-5"])
+        assert filtered == ["claude-sonnet-5"]
+
+    def test_bare_fable_5_accepted(self):
+        filtered = filter_latest_claude_models(["claude-fable-5"])
+        assert filtered == ["claude-fable-5"]
+
+    def test_dated_haiku_still_accepted(self):
+        """Regression guard: full family-major-minor-date ids keep working."""
+        filtered = filter_latest_claude_models(["claude-haiku-4-5-20251001"])
+        assert filtered == ["claude-haiku-4-5-20251001"]
+
+    def test_opus_4_8_long_suffixed_accepted(self):
+        """A trailing non-numeric suffix (e.g. the '-long' context variant)
+        must not prevent the family-major-minor prefix from matching."""
+        filtered = filter_latest_claude_models(["claude-opus-4-8-long"])
+        assert filtered == ["claude-opus-4-8-long"]
+
+    def test_bare_ids_rank_above_dated_siblings(self):
+        """claude-opus-5 (major 5) should outrank claude-opus-4-8 (major 4)."""
+        filtered = filter_latest_claude_models(
+            ["claude-opus-4-8", "claude-opus-5"], max_per_family=1
+        )
+        assert filtered == ["claude-opus-5"]
+
+    def test_junk_still_rejected(self):
+        """Non-Claude-model junk must still be dropped, bare-id support or not."""
+        junk = [
+            "invalid-model-name",
+            "gpt-4",
+            "claude-turbo-5",  # not a recognized family
+            "claude-opus",  # missing the required major version
+            "claude-opus-abc",  # non-numeric major
+        ]
+        filtered = filter_latest_claude_models(junk)
+        assert filtered == []
+
+    def test_regression_superset_over_real_cache_snapshot(self):
+        """The ids that passed before this fix must still pass after it.
+
+        Mirrors the raw ``name`` values seen in a real
+        ``~/.code_puppy/claude_models.json`` snapshot (13 raw keys / 7 unique
+        names) used to diagnose this bug.
+        """
+        raw_names = [
+            "claude-fable-5",
+            "claude-fable-5-1",
+            "claude-haiku-4-5-20251001",
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-sonnet-5",
+        ]
+        previously_passing = {
+            "claude-fable-5",
+            "claude-haiku-4-5-20251001",
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+        }
+        after = set(
+            filter_latest_claude_models(
+                raw_names, max_per_family={"default": 1, "opus": 3, "fable": 3}
+            )
+        )
+        assert previously_passing <= after
+        assert {"claude-opus-5", "claude-sonnet-5"} <= after
+
+
 # ============================================================================
 # MODEL STORAGE AND MANAGEMENT
 # ============================================================================

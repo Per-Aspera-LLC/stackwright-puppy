@@ -139,6 +139,87 @@ changed, no core-edit involved (both are inside the plugin's own tree):
 - Tests: `tests/plugins/telemetry_ndjson/test_background_dispatch_evidence.py` (new file, kept
   separate from the architectural lock-in `test_callbacks.py`).
 
+## Claude Code OAuth model filter — bare family-major id support
+
+**Upstream source:** `code-puppy-core-plugins@0.0.76`
+(`code_puppy_core_plugins/claude_code_oauth/model_filter.py`).
+**Cherry-pick title:** `fix(claude_code_oauth): accept bare family-major Claude ids (port of core-plugins 0.0.76 model_filter)`.
+
+**Why:** the fork's `claude_code_oauth/utils.py` still carries its
+pre-refactor, monolithic `filter_latest_claude_models()` (the fork predates
+upstream's extraction of this logic into the separately-packaged
+`code-puppy-core-plugins`, which `puppy/` does not depend on). That old
+implementation only recognized `claude-{family}-{major}-{minor}-{date}`
+(or the dotted-minor variant) plus five hardcoded `model_name == "..."`
+exceptions. Bare `claude-{family}-{major}` ids with no minor/date segment
+(e.g. `claude-opus-5`, `claude-sonnet-5`) matched neither the regexes nor
+any hardcoded branch, so they silently `continue`d out of the loop and never
+reached `ModelFactory.load_config()` — even though the OAuth API and the
+shared `~/.code_puppy/claude_models.json` cache already had them. Full
+diagnostic: `test-runs/dlh-d2a5-2026-09-30-registry-diag.md`.
+
+**What changed** (`code_puppy/plugins/claude_code_oauth/utils.py`):
+
+- Replaced the two narrow `re.match(r"claude-(haiku|sonnet|opus)-(\d+)-(\d+)-(\d+)", ...)`
+  patterns and the five hardcoded `model_name == "claude-..."` branches with
+  upstream's single generalized regex (`_MODEL_RE` + `_parse_model()`),
+  ported verbatim from `model_filter.py`:
+
+  ```python
+  _MODEL_RE = re.compile(
+      r"claude-(haiku|sonnet|opus|fable)-(\d+)"
+      r"(?:[-.](\d{1,2})(?!\d))?"
+      r"(?:-(\d{8}))?(?![\d.])"
+  )
+  ```
+
+  Minor and date are both optional, so a bare id parses to `(family, major, 0, 0)`
+  with no per-id exception needed. The old regex required all three numeric
+  groups (minor and date) and had no `fable` alternative — both are why
+  `claude-opus-5`/`claude-sonnet-5` died and why `claude-fable-5-1` was
+  previously never recognized at all (only the hardcoded `claude-fable-5` was).
+- Ported the accompanying dedupe line (`models = list(dict.fromkeys(models))`)
+  so a base id and its `-long` sibling sharing one model name can't double-count
+  against a family's `max_per_family` slot.
+- Fixed a latent asymmetry the port exposed: `load_claude_models_filtered()`
+  (the load path, used by `ModelFactory.load_config()`) called
+  `filter_latest_claude_models(..., max_per_family={"default": 1, "opus": 3})`
+  — missing the `"fable": 3` key that `add_models_to_extra_config()` (the save
+  path) already had. Under the old regex this never mattered because no
+  second fable id could ever match; under the new regex `claude-fable-5-1`
+  now also matches, so without this fix it would have evicted the
+  already-passing `claude-fable-5` from the `"fable"` family's `default: 1`
+  slot. Added `"fable": 3` to the load path to match the save path.
+
+**What changed** (`code_puppy/plugins/claude_code_oauth/config.py`):
+
+- Added `claude-opus-5`, `claude-opus-5-5`, `claude-sonnet-5`, and
+  `claude-fable-5-1` to `CLAUDE_CODE_OAUTH_CONFIG["long_context_models"]`,
+  mirroring upstream's `config.py` (fork's copy previously only listed the
+  `4-6`/`4-7`/`4-8` opus ids and `claude-fable-5`).
+
+**Scope note:** this is a surgical inline port (regex + one dict), not a
+vendored copy of `model_filter.py` as a new module — the fork does not take
+a dependency on `code-puppy-core-plugins`. Upstream's `config.py` also added
+a `"model_family_limits"` key to de-duplicate the save/load per-family caps
+into one source of truth; that broader refactor was left out of scope here
+(the load/save asymmetry above was fixed directly instead) and can be
+picked up in a follow-up if desired.
+
+**Regression check:** ran `load_claude_models_filtered()` against the real
+`~/.code_puppy/claude_models.json` (13 raw keys / 7 unique model names)
+before and after the change. Before: 7 keys (`fable-5`, `fable-5-long`,
+`haiku-4-5-20251001`, `opus-4-7`, `opus-4-7-long`, `opus-4-8`,
+`opus-4-8-long`) — matches the diagnostic's live probe exactly. After: 13
+keys — a strict superset, adding `fable-5-1(-long)`, `opus-5(-long)`, and
+`sonnet-5(-long)` with nothing dropped.
+
+**Tests:** `tests/plugins/test_claude_code_oauth_models.py::TestBareFamilyMajorIds`
+— bare ids (`claude-opus-5`, `claude-sonnet-5`, `claude-fable-5`), a dated id
+regression guard (`claude-haiku-4-5-20251001`), a `-long`-suffixed id
+(`claude-opus-4-8-long`), major-version ranking, junk rejection, and a
+regression-superset check against the real cache snapshot's raw names.
+
 ## Rebase protocol — 5 commit-classes to preserve
 
 When rebasing onto a new upstream release, cherry-pick these commits **in

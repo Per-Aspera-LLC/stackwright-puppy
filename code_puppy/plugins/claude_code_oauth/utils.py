@@ -345,7 +345,7 @@ def load_claude_models_filtered() -> Dict[str, Any]:
         # Filter to only latest models
         latest_names = set(
             filter_latest_claude_models(
-                model_names, max_per_family={"default": 1, "opus": 3}
+                model_names, max_per_family={"default": 1, "opus": 3, "fable": 3}
             )
         )
 
@@ -440,14 +440,38 @@ def exchange_code_for_tokens(
     return None
 
 
+# claude-{family}-{major}[-|.{minor}][-{yyyymmdd}], e.g. claude-opus-5,
+# claude-opus-5-5, claude-sonnet-4.5-20250929, claude-opus-4-20250514.
+# Minor and date are both optional so bare family-major ids (claude-opus-5,
+# claude-sonnet-5) parse cleanly instead of being silently dropped. The
+# lookaheads stop a date from being misread as a minor version
+# (claude-opus-4-20250514 is 4.0, not 4.20). Undated names rank date 0.
+# Ported from code-puppy-core-plugins 0.0.76's
+# claude_code_oauth/model_filter.py (see CHANGES_FROM_UPSTREAM.md).
+_MODEL_RE = re.compile(
+    r"claude-(haiku|sonnet|opus|fable)-(\d+)"
+    r"(?:[-.](\d{1,2})(?!\d))?"
+    r"(?:-(\d{8}))?(?![\d.])"
+)
+
+
+def _parse_model(model_name: str) -> Optional[Tuple[str, int, int, int]]:
+    """Parse a model name into ``(family, major, minor, date)``."""
+    match = _MODEL_RE.match(model_name)
+    if not match:
+        return None
+    family, major, minor, date = match.groups()
+    return family, int(major), int(minor or 0), int(date or 0)
+
+
 def filter_latest_claude_models(
     models: List[str], max_per_family: Union[int, Dict[str, int]] = 2
 ) -> List[str]:
-    """Filter models to keep the top N latest haiku, sonnet, and opus.
+    """Filter models to keep the top N latest haiku, sonnet, opus, and fable.
 
-    Parses model names in the format claude-{family}-{major}-{minor}-{date}
-    and returns the top ``max_per_family`` versions of each family
-    (haiku, sonnet, opus), sorted newest-first.
+    Parses model names in the format claude-{family}-{major}[-{minor}][-{date}]
+    (minor and date are both optional) and returns the top
+    ``max_per_family`` versions of each family, sorted newest-first.
 
     Args:
         models: List of model name strings to filter.
@@ -455,43 +479,21 @@ def filter_latest_claude_models(
             mapping family name to its limit (e.g. ``{"opus": 3}``). Families
             not present in the dict fall back to ``"default"`` key, or ``2``.
     """
+    # Dedupe while preserving order: base and "-long" config entries share the
+    # same underlying model name, and a duplicate must not consume a slot of
+    # the per-family limit (e.g. [opus-5, opus-5, opus-4-8] silently dropping
+    # opus-4-7 at limit 3).
+    models = list(dict.fromkeys(models))
+
     # Collect all parsed models per family
     # family -> list of (model_name, major, minor, date)
     family_models: Dict[str, List[Tuple[str, int, int, int]]] = {}
 
     for model_name in models:
-        if model_name == "claude-opus-4-8":
-            family_models.setdefault("opus", []).append((model_name, 4, 8, 20250301))
+        parsed = _parse_model(model_name)
+        if parsed is None:
             continue
-        if model_name == "claude-opus-4-7":
-            family_models.setdefault("opus", []).append((model_name, 4, 7, 20250219))
-            continue
-        if model_name == "claude-opus-4-6":
-            family_models.setdefault("opus", []).append((model_name, 4, 6, 20260205))
-            continue
-        if model_name == "claude-sonnet-4-6":
-            family_models.setdefault("sonnet", []).append((model_name, 4, 6, 20250610))
-            continue
-        if model_name == "claude-fable-5":
-            family_models.setdefault("fable", []).append((model_name, 5, 0, 0))
-            continue
-        # Match pattern: claude-{family}-{major}-{minor}-{date}
-        # Examples: claude-haiku-3-5-20241022, claude-sonnet-4-5-20250929
-        match = re.match(r"claude-(haiku|sonnet|opus)-(\d+)-(\d+)-(\d+)", model_name)
-        if not match:
-            # Also try pattern with dots: claude-{family}-{major}.{minor}-{date}
-            match = re.match(
-                r"claude-(haiku|sonnet|opus)-(\d+)\.(\d+)-(\d+)", model_name
-            )
-
-        if not match:
-            continue
-
-        family = match.group(1)
-        major = int(match.group(2))
-        minor = int(match.group(3))
-        date = int(match.group(4))
-
+        family, major, minor, date = parsed
         family_models.setdefault(family, []).append((model_name, major, minor, date))
 
     # Sort each family descending and keep the top N
